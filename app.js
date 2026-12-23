@@ -66,6 +66,9 @@
     equals: '<path d="M5 9.5h14M5 14.5h14"/>',
     hand: '<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11"/><path d="M11 11V4.5a1.5 1.5 0 0 1 3 0V11"/><path d="M14 11V6a1.5 1.5 0 0 1 3 0v7"/><path d="M17 10.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.2a6 6 0 0 1-4.6-2.2L4 14.5a1.6 1.6 0 0 1 2.4-2.1L8 14"/>',
     volume: '<path d="M4 9.5v5h4l5 4V5.5l-5 4z" fill="currentColor" stroke="none"/><path d="M16 8.8a4.6 4.6 0 0 1 0 6.4"/>',
+    music: '<path d="M9 18V5.5l11-2.2v12.2"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="15.5" r="3"/>',
+    plus: '<path d="M12 5.5v13M5.5 12h13"/>',
+    minus: '<path d="M5.5 12h13"/>',
     star: '<path class="star-shape" d="M12 2.4l2.95 5.98 6.6.96-4.78 4.66 1.13 6.58L12 17.49l-5.9 3.1 1.13-6.58L2.45 9.34l6.6-.96z"/>',
     lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>'
   };
@@ -245,7 +248,9 @@
      5. PENYIMPANAN LOKAL
      ------------------------------------------------------------------------ */
   const STORE_KEY = 'toko-pizza-pecahan-v1';
-  function defaultStore() { return { version: 1, active: null, sound: true, students: {} }; }
+  function clamp01(v) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0; }
+  function defaultAudio() { return { sfxOn: true, sfx: 0.85, musicOn: true, music: 0.35 }; }
+  function defaultStore() { return { version: 1, active: null, sound: true, audio: defaultAudio(), students: {} }; }
   function normalizeStudent(v, key) {
     const levels = {};
     if (v.levels && typeof v.levels === 'object') {
@@ -273,6 +278,13 @@
       if (!parsed || typeof parsed !== 'object' || !parsed.students || typeof parsed.students !== 'object') return defaultStore();
       const base = defaultStore();
       base.sound = parsed.sound !== false;
+      const pa = (parsed.audio && typeof parsed.audio === 'object') ? parsed.audio : {};
+      base.audio = {
+        sfxOn: pa.sfxOn !== false,
+        sfx: typeof pa.sfx === 'number' ? clamp01(pa.sfx) : base.audio.sfx,
+        musicOn: pa.musicOn !== false,
+        music: typeof pa.music === 'number' ? clamp01(pa.music) : base.audio.music
+      };
       Object.keys(parsed.students).forEach((k) => {
         const v = parsed.students[k];
         if (v && typeof v === 'object' && typeof v.name === 'string') base.students[k] = normalizeStudent(v, k);
@@ -299,6 +311,7 @@
   const state = {
     data: loadStore(),
     route: '',
+    audioOpen: false,
     session: null,   // sesi level aktif
     exam: null,      // sesi ujian aktif
     modalOpen: false,
@@ -319,51 +332,265 @@
   }
 
   /* ------------------------------------------------------------------------
-     7. EFEK SUARA SEDERHANA (Web Audio API, tanpa file)
+     7. AUDIO: EFEK SUARA (Web Audio API) + MUSIK LATAR (file MP3 lokal)
      ------------------------------------------------------------------------ */
   const Sound = {
     ctx: null,
+    master: null,
+    noiseBuf: null,
+    volume() {
+      const a = state.data.audio;
+      return (state.data.sound && a.sfxOn) ? a.sfx : 0;
+    },
+    applyVolume() {
+      if (!this.ctx || !this.master) return;
+      const v = this.volume();
+      try { this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015); }
+      catch (e) { try { this.master.gain.value = v; } catch (e2) { /* abaikan */ } }
+    },
     ensure() {
-      if (!state.data.sound) return null;
+      if (this.volume() <= 0) return null;
       try {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return null;
-        if (!this.ctx) this.ctx = new AC();
-        if (this.ctx.state === 'suspended') this.ctx.resume();
+        if (!this.ctx) {
+          this.ctx = new AC();
+          this.master = this.ctx.createGain();
+          this.master.gain.value = this.volume();
+          this.master.connect(this.ctx.destination);
+        }
+        if (this.ctx.state === 'suspended' && this.ctx.resume) {
+          const p = this.ctx.resume();
+          if (p && p.catch) p.catch(() => { /* abaikan */ });
+        }
         return this.ctx;
       } catch (e) { return null; }
     },
-    tone(freq, delay, dur, type, vol) {
+    unlock() { this.ensure(); },
+    // Nada tunggal dengan sedikit glide (slideTo) agar terdengar hidup.
+    tone(freq, delay, dur, type, vol, slideTo) {
       const ctx = this.ensure();
       if (!ctx) return;
       try {
         const t0 = ctx.currentTime + (delay || 0);
+        const d = Math.max(0.03, dur || 0.12);
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = type || 'sine';
         osc.frequency.setValueAtTime(freq, t0);
+        if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + d);
         gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.exponentialRampToValueAtTime(vol || 0.06, t0 + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + (dur || 0.12));
-        osc.connect(gain); gain.connect(ctx.destination);
-        osc.start(t0); osc.stop(t0 + (dur || 0.12) + 0.04);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol || 0.06), t0 + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+        osc.connect(gain); gain.connect(this.master);
+        osc.start(t0); osc.stop(t0 + d + 0.05);
       } catch (e) { /* abaikan */ }
     },
+    // Desis pendek (noise terfilter) untuk aksen "tik", "plop", dan kilau.
+    noise(delay, dur, vol, freq, type, q) {
+      const ctx = this.ensure();
+      if (!ctx) return;
+      try {
+        if (!this.noiseBuf) {
+          const len = Math.floor(ctx.sampleRate * 0.5);
+          const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+          const data = buf.getChannelData(0);
+          for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+          this.noiseBuf = buf;
+        }
+        const t0 = ctx.currentTime + (delay || 0);
+        const d = Math.max(0.02, dur || 0.08);
+        const src = ctx.createBufferSource();
+        src.buffer = this.noiseBuf;
+        const filter = ctx.createBiquadFilter();
+        filter.type = type || 'highpass';
+        filter.frequency.setValueAtTime(freq || 4000, t0);
+        if (q) filter.Q.value = q;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol || 0.03), t0 + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+        src.connect(filter); filter.connect(gain); gain.connect(this.master);
+        src.start(t0); src.stop(t0 + d + 0.04);
+      } catch (e) { /* abaikan */ }
+    },
+    arp(freqs, gap, dur, type, vol, delay) {
+      freqs.forEach((f, i) => this.tone(f, (delay || 0) + i * gap, dur, type, vol));
+    },
+    chime(freq, delay, dur, vol) {
+      this.tone(freq, delay, dur || 0.3, 'sine', vol || 0.07);
+      this.tone(freq * 2, delay, (dur || 0.3) * 0.75, 'sine', (vol || 0.07) * 0.32);
+      this.noise(delay, 0.12, 0.018, 6500, 'highpass');
+    },
+    // Lonceng bintang: satu "ting" per bintang yang didapat.
+    starDings(count, startDelay) {
+      const base = startDelay || 0;
+      for (let i = 0; i < count; i++) this.chime(1318.5 * (i === 2 ? 1.5 : 1), base + i * 0.19, 0.34, 0.07);
+    },
     play(name) {
-      if (!state.data.sound) return;
+      if (this.volume() <= 0) return;
       switch (name) {
-        case 'click': this.tone(620, 0, 0.06, 'triangle', 0.04); break;
-        case 'select': this.tone(520, 0, 0.06, 'sine', 0.05); break;
-        case 'place': this.tone(430, 0, 0.08, 'triangle', 0.06); this.tone(620, 0.04, 0.08, 'triangle', 0.04); break;
-        case 'remove': this.tone(300, 0, 0.08, 'triangle', 0.05); break;
-        case 'correct': [660, 880, 1100].forEach((f, i) => this.tone(f, i * 0.09, 0.16, 'triangle', 0.065)); break;
-        case 'soft': [660, 880].forEach((f, i) => this.tone(f, i * 0.09, 0.16, 'triangle', 0.055)); break;
-        case 'wrong': this.tone(240, 0, 0.14, 'sine', 0.06); this.tone(190, 0.12, 0.2, 'sine', 0.06); break;
-        case 'complete': [523, 659, 784].forEach((f, i) => this.tone(f, i * 0.11, 0.22, 'triangle', 0.06)); break;
-        case 'win': [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, i * 0.11, 0.24, 'triangle', 0.065)); break;
+        case 'tick':
+          this.tone(700, 0, 0.045, 'triangle', 0.035, 760);
+          break;
+        case 'click':
+          this.tone(640, 0, 0.055, 'triangle', 0.05, 800);
+          this.noise(0, 0.025, 0.018, 3200, 'bandpass', 1.2);
+          break;
+        case 'select':
+          this.tone(560, 0, 0.06, 'sine', 0.06, 620);
+          this.tone(840, 0.05, 0.09, 'triangle', 0.055);
+          break;
+        case 'place':
+          this.tone(392, 0, 0.1, 'sine', 0.095, 540);
+          this.tone(784, 0.035, 0.11, 'triangle', 0.045);
+          this.noise(0, 0.03, 0.022, 1700, 'bandpass', 1);
+          break;
+        case 'remove':
+          this.tone(460, 0, 0.08, 'sine', 0.075, 280);
+          this.noise(0, 0.03, 0.016, 1200, 'bandpass', 1);
+          break;
+        case 'hint':
+          // Salah pertama: nada lembut "ayo coba lagi", tidak menakutkan.
+          this.tone(587.33, 0, 0.14, 'triangle', 0.06);
+          this.tone(493.88, 0.13, 0.22, 'triangle', 0.06);
+          this.tone(493.88, 0.13, 0.22, 'sine', 0.03);
+          break;
+        case 'wrong':
+          // Salah kedua: bunyi "bonk" rendah yang lembut.
+          this.tone(233.08, 0, 0.17, 'sine', 0.09, 196);
+          this.tone(174.61, 0.16, 0.24, 'sine', 0.08);
+          this.tone(116.54, 0.16, 0.24, 'triangle', 0.04);
+          break;
+        case 'correct':
+          // Hadiah poin +10: arpeggio ceria naik + lonceng kilau.
+          this.arp([783.99, 987.77, 1174.66, 1567.98], 0.06, 0.2, 'triangle', 0.085);
+          this.tone(523.25, 0, 0.22, 'sine', 0.05);
+          this.chime(1567.98, 0.2, 0.32, 0.07);
+          this.tone(2093, 0.27, 0.28, 'sine', 0.045);
+          this.noise(0.2, 0.32, 0.028, 5200, 'highpass');
+          break;
+        case 'soft':
+          // Benar setelah petunjuk: tetap gembira, tapi lebih kalem (+5).
+          this.arp([659.25, 880], 0.09, 0.2, 'triangle', 0.07);
+          this.chime(1318.5, 0.14, 0.28, 0.055);
+          this.noise(0.14, 0.2, 0.018, 5200, 'highpass');
+          break;
+        case 'welcome':
+          this.arp([523.25, 783.99, 1046.5], 0.09, 0.22, 'triangle', 0.075);
+          this.chime(1567.98, 0.22, 0.3, 0.06);
+          break;
+        case 'complete':
+          this.arp([523.25, 659.25, 783.99, 659.25], 0.1, 0.2, 'triangle', 0.07);
+          this.tone(261.63, 0.3, 0.45, 'sine', 0.07);
+          this.tone(392, 0.3, 0.45, 'triangle', 0.05);
+          this.noise(0.3, 0.3, 0.02, 5200, 'highpass');
+          break;
+        case 'win':
+          // Fanfare gembira: nada pembuka, akor C mayor, lalu kilau.
+          this.arp([783.99, 1046.5, 1318.5, 1567.98], 0.095, 0.17, 'triangle', 0.08);
+          [523.25, 659.25, 783.99, 1046.5].forEach((f) => this.tone(f, 0.42, 0.7, 'triangle', 0.06));
+          this.tone(130.81, 0.42, 0.6, 'sine', 0.11);
+          this.tone(261.63, 0.42, 0.6, 'triangle', 0.055);
+          this.arp([1318.5, 1567.98, 2093], 0.09, 0.24, 'sine', 0.05, 0.95);
+          this.noise(0.42, 0.55, 0.032, 5400, 'highpass');
+          break;
       }
     }
   };
+
+  // Musik latar memakai elemen <audio> biasa (loop) agar hemat memori dan
+  // tetap berjalan di file:// tanpa server. Volume diatur lewat fade halus.
+  const Music = {
+    src: 'assets/musik-latar.mp3',
+    el: null,
+    unlocked: false,
+    failed: false,
+    fadeTimer: null,
+    curVol: 0,
+    pendingDone: null,
+    ensure() {
+      if (this.el || this.failed) return this.el;
+      try {
+        const a = new Audio(this.src);
+        a.loop = true;
+        a.preload = 'auto';
+        a.volume = 0;
+        a.setAttribute('playsinline', '');
+        a.addEventListener('error', () => { this.failed = true; }, { once: true });
+        this.el = a;
+        return a;
+      } catch (e) { this.failed = true; return null; }
+    },
+    target() {
+      const a = state.data.audio;
+      return (state.data.sound && a.musicOn) ? a.music : 0;
+    },
+    shouldPlay() { return this.unlocked && !this.failed && this.target() > 0.001; },
+    fadeTo(to, ms, done) {
+      if (this.fadeTimer) { clearInterval(this.fadeTimer); this.fadeTimer = null; }
+      this.pendingDone = null;
+      const a = this.el;
+      if (!a) { if (done) done(); return; }
+      const from = this.curVol, t0 = Date.now(), dur = Math.max(1, ms);
+      const tick = () => {
+        const p = Math.min(1, (Date.now() - t0) / dur);
+        this.curVol = from + (to - from) * p;
+        try { a.volume = clamp01(this.curVol); } catch (e) { /* abaikan */ }
+        if (p >= 1) {
+          clearInterval(this.fadeTimer); this.fadeTimer = null;
+          const cb = this.pendingDone; this.pendingDone = null;
+          if (cb) cb();
+        }
+      };
+      this.pendingDone = done || null;
+      this.fadeTimer = setInterval(tick, 30);
+      tick();
+    },
+    // Browser hanya mengizinkan bunyi setelah gestur pengguna (klik/ketuk/tombol).
+    unlock() {
+      const was = this.unlocked;
+      this.unlocked = true;
+      if (!was || (this.el && this.el.paused && this.shouldPlay())) this.sync();
+    },
+    sync() {
+      const a = this.ensure();
+      if (!a) return;
+      const t = this.shouldPlay() ? this.target() : 0;
+      if (t > 0) {
+        if (a.paused) {
+          try {
+            const p = a.play();
+            if (p && p.catch) p.catch(() => { /* tunggu gestur berikutnya */ });
+          } catch (e) { /* abaikan */ }
+        }
+        this.fadeTo(t, this.curVol > 0 ? 200 : 900);
+      } else {
+        const self = this;
+        const stop = function () {
+          if (self.shouldPlay() || !self.el) return;
+          try { self.el.pause(); } catch (e) { /* abaikan */ }
+          self.curVol = 0;
+          try { self.el.volume = 0; } catch (e) { /* abaikan */ }
+        };
+        if (a.paused) stop(); else this.fadeTo(0, 260, stop);
+      }
+    }
+  };
+  function unlockAudio() {
+    Sound.unlock();
+    Music.unlock();
+  }
+  ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => {
+    window.addEventListener(ev, unlockAudio, { passive: true, capture: true });
+  });
+  let lastSfxPreview = 0;
+  function previewSfx() {
+    const now = Date.now();
+    if (now - lastSfxPreview < 130) return;
+    lastSfxPreview = now;
+    Sound.play('tick');
+  }
 
   /* ------------------------------------------------------------------------
      8. TOAST, CONFETTI, MODAL
@@ -499,6 +726,7 @@
   function router() {
     cleanupTransient();
     closeModal();
+    state.audioOpen = false;
     state.session = null;
     state.exam = null;
     const s = activeStudent();
@@ -526,14 +754,164 @@
   /* ------------------------------------------------------------------------
      10. HEADER MENGAMBANG
      ------------------------------------------------------------------------ */
-  function updateSoundButtons() {
-    $$('[data-action="sound"]').forEach((btn) => {
-      const on = !!state.data.sound;
-      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-      btn.setAttribute('aria-label', on ? 'Suara nyala. Ketuk untuk mematikan suara.' : 'Suara mati. Ketuk untuk menyalakan suara.');
-      btn.title = on ? 'Matikan suara' : 'Nyalakan suara';
-      btn.innerHTML = icon(on ? 'speaker' : 'speakerOff');
+  function audioAnyOn() {
+    const a = state.data.audio;
+    return !!state.data.sound && (a.sfxOn || a.musicOn);
+  }
+  function audioSwitchHTML(key, label) {
+    return '<button type="button" class="switch-btn" data-action="audio-toggle" data-audio-key="' + key + '" role="switch" aria-checked="true" aria-label="' + label + '">' +
+      '<span class="switch-state" data-audio-state aria-hidden="true">Nyala</span>' +
+      '<span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span></button>';
+  }
+  function audioVolumeHTML(key, label) {
+    const pct = Math.round(clamp01(state.data.audio[key]) * 100);
+    return '<div class="audio-volume">' +
+      '<button type="button" class="step-btn" data-action="audio-step" data-audio-target="' + key + '" data-step="-10" aria-label="Kecilkan volume ' + label + '">' + icon('minus') + '</button>' +
+      '<input type="range" class="audio-range" data-audio-range="' + key + '" min="0" max="100" step="5" value="' + pct + '" style="--fill:' + pct + '%" aria-label="Volume ' + label + '">' +
+      '<button type="button" class="step-btn" data-action="audio-step" data-audio-target="' + key + '" data-step="10" aria-label="Besarkan volume ' + label + '">' + icon('plus') + '</button>' +
+      '<output class="audio-val" data-audio-val="' + key + '" aria-label="Nilai volume ' + label + '">' + pct + '%</output>' +
+      '</div>';
+  }
+  function audioPanelHTML() {
+    return '<div class="audio-panel" id="audioPanel" role="dialog" aria-label="Pengaturan Audio" hidden>' +
+      '<div class="audio-head"><span class="audio-title">' + icon('speaker') + ' Pengaturan Audio</span>' +
+      '<button type="button" class="icon-btn audio-close" data-action="audio-close" aria-label="Tutup pengaturan audio" title="Tutup">' + icon('x') + '</button></div>' +
+      '<div class="audio-master"><span class="audio-master-label">Semua Suara</span>' + audioSwitchHTML('sound', 'Semua suara') + '</div>' +
+      '<div class="audio-group">' +
+      '<div class="audio-group-head"><span class="audio-group-label">' + icon('speaker') + ' Efek Suara</span>' + audioSwitchHTML('sfxOn', 'Efek suara') + '</div>' +
+      audioVolumeHTML('sfx', 'efek suara') +
+      '</div>' +
+      '<div class="audio-group">' +
+      '<div class="audio-group-head"><span class="audio-group-label">' + icon('music') + ' Musik Latar</span>' + audioSwitchHTML('musicOn', 'Musik latar') + '</div>' +
+      audioVolumeHTML('music', 'musik latar') +
+      '</div>' +
+      '<p class="audio-hint">Geser penggeser atau ketuk − / + untuk mengatur besar-kecil suara. Pengaturan tersimpan otomatis di perangkat ini.</p>' +
+      '</div>';
+  }
+  function audioWrapHTML() {
+    return '<div class="audio-wrap">' +
+      '<button type="button" class="icon-btn" data-action="sound" aria-haspopup="dialog" aria-expanded="false" aria-controls="audioPanel" aria-label="Pengaturan audio" title="Pengaturan audio"></button>' +
+      audioPanelHTML() + '</div>';
+  }
+  function syncAudioPanel() {
+    const panel = $('#audioPanel');
+    if (!panel) return;
+    const a = state.data.audio;
+    const master = !!state.data.sound;
+    const states = { sound: master, sfxOn: !!a.sfxOn, musicOn: !!a.musicOn };
+    $$('[role="switch"][data-audio-key]', panel).forEach((btn) => {
+      const on = !!states[btn.getAttribute('data-audio-key')];
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+      const st = $('[data-audio-state]', btn);
+      if (st) st.textContent = on ? 'Nyala' : 'Mati';
     });
+    panel.classList.toggle('is-master-off', !master);
+    ['sfx', 'music'].forEach((key) => {
+      const pct = Math.round(clamp01(a[key]) * 100);
+      const input = $('[data-audio-range="' + key + '"]', panel);
+      if (input) {
+        const active = document.activeElement === input;
+        if (!active) input.value = String(pct);
+        const shown = active ? Math.round(Number(input.value) || 0) : pct;
+        input.style.setProperty('--fill', Math.max(0, Math.min(100, shown)) + '%');
+        input.disabled = !master;
+      }
+      const out = $('[data-audio-val="' + key + '"]', panel);
+      if (out) out.textContent = pct + '%';
+      $$('[data-action="audio-step"][data-audio-target="' + key + '"]', panel).forEach((btn) => {
+        const step = parseInt(btn.getAttribute('data-step'), 10) || 0;
+        btn.disabled = !master || (step < 0 ? pct <= 0 : pct >= 100);
+      });
+    });
+  }
+  function updateSoundButtons() {
+    const anyOn = audioAnyOn();
+    $$('[data-action="sound"]').forEach((btn) => {
+      btn.setAttribute('aria-expanded', state.audioOpen ? 'true' : 'false');
+      btn.setAttribute('aria-label', 'Pengaturan audio. ' + (anyOn ? 'Suara nyala.' : 'Suara mati.'));
+      btn.title = 'Pengaturan audio';
+      btn.classList.toggle('is-muted', !anyOn);
+      btn.innerHTML = icon(anyOn ? 'speaker' : 'speakerOff');
+    });
+    syncAudioPanel();
+  }
+  function positionAudioPanel() {
+    const panel = $('#audioPanel');
+    const btn = $('[data-action="sound"]');
+    if (!panel || panel.hidden || !btn) return;
+    const r = btn.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const margin = 12, gap = 10;
+    const width = Math.min(384, vw - margin * 2);
+    panel.style.width = width + 'px';
+    const ph = panel.offsetHeight;
+    let left = r.right - width;
+    left = Math.max(margin, Math.min(left, vw - width - margin));
+    let top = r.bottom + gap;
+    if (top + ph > vh - margin) {
+      const above = r.top - gap - ph;
+      top = above >= margin ? above : Math.max(margin, vh - ph - margin);
+    }
+    panel.style.left = Math.round(left) + 'px';
+    panel.style.top = Math.round(top) + 'px';
+  }
+  function openAudioPanel() {
+    const panel = $('#audioPanel');
+    if (!panel) return;
+    state.audioOpen = true;
+    state.audioOpenedAt = Date.now();
+    panel.hidden = false;
+    updateSoundButtons();
+    positionAudioPanel();
+    const first = $('.switch-btn', panel);
+    if (first) { try { first.focus({ preventScroll: true }); } catch (e) { /* abaikan */ } }
+    Sound.play('tick');
+  }
+  function closeAudioPanel(refocus) {
+    const panel = $('#audioPanel');
+    state.audioOpen = false;
+    if (panel && !panel.hidden) panel.hidden = true;
+    updateSoundButtons();
+    if (refocus) {
+      const btn = $('[data-action="sound"]');
+      if (btn) { try { btn.focus({ preventScroll: true }); } catch (e) { /* abaikan */ } }
+    }
+  }
+  function toggleAudioSetting(key) {
+    const a = state.data.audio;
+    if (key === 'sound') state.data.sound = !state.data.sound;
+    else if (key === 'sfxOn' || key === 'musicOn') a[key] = !a[key];
+    else return;
+    saveStore();
+    Sound.applyVolume();
+    updateSoundButtons();
+    Music.sync();
+    if (key === 'sound') {
+      toast(state.data.sound ? 'Semua suara dinyalakan.' : 'Semua suara dimatikan.');
+      if (state.data.sound) Sound.play('click');
+    } else if (key === 'sfxOn' && a.sfxOn) {
+      Sound.play('click');
+    }
+  }
+  function setAudioVolume(key, pct) {
+    if (key !== 'sfx' && key !== 'music') return;
+    pct = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    const a = state.data.audio;
+    a[key] = pct / 100;
+    if (pct > 0) { a[key + 'On'] = true; state.data.sound = true; }
+    saveStore();
+    Sound.applyVolume();
+    updateSoundButtons();
+    if (key === 'music') Music.sync();
+  }
+  function stepAudioVolume(key, delta) {
+    if (key !== 'sfx' && key !== 'music') return;
+    const cur = Math.round(clamp01(state.data.audio[key]) * 100);
+    const next = Math.max(0, Math.min(100, cur + delta));
+    if (next === cur) return;
+    setAudioVolume(key, next);
+    if (key === 'sfx' && next > 0) Sound.play('tick');
   }
   function renderTopbar() {
     const el = $('#topbar');
@@ -543,13 +921,11 @@
     const examMode = !!(state.exam && !state.exam.finished);
     const brand = '<button type="button" class="brand" data-nav="beranda" aria-label="Toko Pizza Pecahan — kembali ke beranda">' +
       '<span class="brand-mark">' + miniPizza() + '</span><span class="brand-name">Toko Pizza Pecahan</span></button>';
-    const actions = '<div class="top-actions">' +
-      '<button type="button" class="icon-btn" data-action="sound" aria-pressed="true" aria-label="Suara"></button>' + '</div>';
     if (examMode) {
       el.innerHTML = '<div class="topbar-wrap"><header class="topbar">' + brand +
         '<span class="top-exam-label"><span class="chip chip-yellow">' + icon('trophy') + ' Ujian Koki</span></span>' +
         '<div class="top-actions" style="margin-left:auto">' +
-        '<button type="button" class="icon-btn" data-action="sound" aria-pressed="true" aria-label="Suara"></button>' +
+        audioWrapHTML() +
         '<button type="button" class="btn btn-ghost btn-sm" data-nav="beranda">Keluar</button></div>' +
         '</header></div>';
       updateSoundButtons();
@@ -568,8 +944,7 @@
     nav += '</nav>';
     const initial = s.name.trim().charAt(0).toUpperCase() || 'K';
     el.innerHTML = '<div class="topbar-wrap"><header class="topbar">' + brand + nav +
-      '<div class="top-actions">' +
-      '<button type="button" class="icon-btn" data-action="sound" aria-pressed="true" aria-label="Suara"></button>' +
+      '<div class="top-actions">' + audioWrapHTML() +
       '<button type="button" class="player-chip" data-nav="masuk" title="Ganti pemain" aria-label="Pemain aktif: ' + escapeHtml(s.name) + '. Ketuk untuk ganti pemain.">' +
       '<span class="player-avatar" aria-hidden="true">' + escapeHtml(initial) + '</span>' +
       '<span class="player-name">' + escapeHtml(s.name) + '</span>' + icon('swap') + '</button>' +
@@ -664,7 +1039,8 @@
         st.updatedAt = Date.now();
         state.data.active = key;
         saveStore();
-        Sound.play('click');
+        Sound.play('welcome');
+        Music.sync();
         toast(isNew ? 'Halo, ' + st.name + '! Selamat datang, calon koki hebat!' : 'Selamat datang kembali, ' + st.name + '!');
         setHash('#beranda');
       });
@@ -680,7 +1056,8 @@
         state.data.active = key;
         st.updatedAt = Date.now();
         saveStore();
-        Sound.play('click');
+        Sound.play('welcome');
+        Music.sync();
         toast('Halo, ' + st.name + '! Lanjutkan petualanganmu, yuk!');
         setHash('#beranda');
       });
@@ -825,7 +1202,7 @@
       '<li><b>Di HP atau tablet:</b> ketuk atau geser potongan pizza dengan jari.</li>' +
       '<li>Setiap tarikan selalu punya alternatif ketuk, jadi kamu bisa memilih yang paling nyaman.</li>' +
       '<li>Ketuk potongan yang sudah terisi untuk mengembalikannya ke baki.</li>' +
-      '<li>Suara bisa dinyalakan atau dimatikan lewat tombol speaker di pojok kanan atas.</li>' +
+      '<li>Ketuk tombol speaker di pojok kanan atas untuk membuka pengaturan audio: nyalakan atau matikan suara, atur besar-kecil efek suara, dan atur musik latar.</li>' +
       '</ul></div>' +
       '<div class="card info-block"><h2>Progres & Privasi</h2><ul class="tips-list">' +
       '<li>Level, skor, bintang, dan nilai ujian tersimpan otomatis di browser perangkat ini.</li>' +
@@ -1366,7 +1743,7 @@
       Sound.play('wrong');
       renderQuestion({ focusSel: '#nextBtn', scrollFeedback: true });
     } else {
-      Sound.play('wrong');
+      Sound.play('hint');
       renderQuestion({ focusSel: '#checkBtn', scrollFeedback: true });
     }
   }
@@ -1399,8 +1776,8 @@
     saveStore();
     sess.finished = true;
     sess.result = { stars: stars, isNewBest: isNewBest, bestScore: bestScore, bestStars: bestStars };
-    if (stars >= 2) { Sound.play('win'); confetti(stars === 3 ? 46 : 24); }
-    else Sound.play('complete');
+    if (stars >= 2) { Sound.play('win'); Sound.starDings(stars, 0.55); confetti(stars === 3 ? 46 : 24); }
+    else { Sound.play('complete'); Sound.starDings(1, 0.62); }
     renderLevelResult();
   }
   function renderLevelResult() {
@@ -1567,6 +1944,7 @@
     saveStore();
     ex.finished = true;
     Sound.play(score >= 70 ? 'win' : 'complete');
+    if (score >= 70) Sound.starDings(score >= 90 ? 3 : 2, 0.6);
     toast('Ujian selesai! Nilaimu ' + score + '/100.');
     if (score >= 70) setTimeout(() => { if (state.route === 'hasil') confetti(44); }, 350);
     navigate('hasil');
@@ -1733,23 +2111,56 @@
   document.addEventListener('click', (e) => {
     const target = e.target;
     if (!target || !target.closest) return;
+    const audioEl = target.closest('[data-action="sound"], [data-action="audio-close"], [data-action="audio-toggle"], [data-action="audio-step"]');
+    if (audioEl) {
+      const act = audioEl.getAttribute('data-action');
+      if (act === 'sound') {
+        if (state.audioOpen) closeAudioPanel(true); else openAudioPanel();
+      } else if (act === 'audio-close') {
+        closeAudioPanel(true);
+      } else if (act === 'audio-toggle') {
+        toggleAudioSetting(audioEl.getAttribute('data-audio-key'));
+      } else if (act === 'audio-step') {
+        stepAudioVolume(audioEl.getAttribute('data-audio-target'), parseInt(audioEl.getAttribute('data-step'), 10) || 0);
+      }
+      return;
+    }
+    if (state.audioOpen && !target.closest('#audioPanel')) closeAudioPanel(false);
     const nav = target.closest('[data-nav]');
     if (nav) {
       e.preventDefault();
       navigate(nav.getAttribute('data-nav'));
       return;
     }
-    const soundBtn = target.closest('[data-action="sound"]');
-    if (soundBtn) {
-      state.data.sound = !state.data.sound;
-      saveStore();
-      updateSoundButtons();
-      if (state.data.sound) Sound.play('click');
-      toast(state.data.sound ? 'Suara dinyalakan.' : 'Suara dimatikan.');
+  });
+  document.addEventListener('input', (e) => {
+    const range = e.target && e.target.closest ? e.target.closest('[data-audio-range]') : null;
+    if (!range) return;
+    const key = range.getAttribute('data-audio-range');
+    const raw = Math.max(0, Math.min(100, Math.round((Number(range.value) || 0) / 5) * 5));
+    range.style.setProperty('--fill', raw + '%');
+    setAudioVolume(key, raw);
+    if (key === 'sfx') previewSfx();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.audioOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeAudioPanel(true);
     }
   });
+  window.addEventListener('resize', positionAudioPanel);
+  window.addEventListener('scroll', (e) => {
+    // Abaikan sisa event gulir sesaat setelah panel dibuka (mis. gulir halus dari fokus sebelumnya).
+    if (!state.audioOpen || Date.now() - (state.audioOpenedAt || 0) < 250) return;
+    const t = e.target;
+    if (t && t.nodeType === 1 && t.closest && t.closest('#audioPanel')) return;
+    closeAudioPanel(false);
+  }, true);
   window.addEventListener('hashchange', router);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', router);
   else router();
+
+  // Kait bantu untuk memeriksa status audio saat pengujian (tidak dipakai di UI).
+  window.__tppAudio = { Sound: Sound, Music: Music };
 
 })();
